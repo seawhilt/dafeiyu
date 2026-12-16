@@ -35,6 +35,9 @@ export { BALANCE_ENDPOINT }
 
 const here = dirname(fileURLToPath(import.meta.url))
 const assetsRoot = resolve(here, '..', '..', 'assets')
+// The daemon sweeps its own hook reducers; the DSH plugin owns a reducer too
+// and must run the same clock, or its ERROR states never expire.
+const SESSION_SWEEP_MS = 60_000
 export const Config = Schema.object({
   enabled: Schema.boolean().default(true).description('启用桌面大肥鱼'),
   scale: Schema.number().min(SCALE_RANGE.min).max(SCALE_RANGE.max).step(0.01).default(DEFAULT_SCALE).role('slider').description('角色大小'),
@@ -280,6 +283,7 @@ function mountCompanion(ctx, config = {}, eventCtx = ctx, logger) {
   let reducer
   let runtimeMode
   let restartTimer
+  let sweepTimer
   const balance = createBalanceMonitor({
     query: createBalanceQuery(ctx),
     onChange(snapshot) {
@@ -290,6 +294,8 @@ function mountCompanion(ctx, config = {}, eventCtx = ctx, logger) {
   })
 
   const stopRuntime = (reason = 'settings-change') => {
+    if (sweepTimer) clearInterval(sweepTimer)
+    sweepTimer = undefined
     director?.stop()
     director = undefined
     bridge?.stop(reason)
@@ -393,6 +399,10 @@ function mountCompanion(ctx, config = {}, eventCtx = ctx, logger) {
       pluginVersion: pkg.version,
       message: 'BigFish connected to DSH',
     }))
+    // The shared daemon keeps the last task list per source. Publish ours even
+    // when it is empty, or a restarted plugin would leave the previous run's
+    // sessions listed until two new sessions happened to be active at once.
+    for (const message of reducer.forceTasks()) bridge.send(message)
     bridge.send(createMessage(CompanionMessageKind.STATE, {
       state: CompanionState.IDLE,
       phase: 'plugin-start',
@@ -400,6 +410,20 @@ function mountCompanion(ctx, config = {}, eventCtx = ctx, logger) {
       message: '我在这儿等新任务哦',
       detail: 'DSH · 等待下一次任务',
     }))
+    sweepTimer = setInterval(() => {
+      if (!bridge || !reducer) return
+      try {
+        // A session that is no longer open (closed or archived) can never send
+        // another event, so its last ERROR would otherwise outlive the TTL.
+        const isLive = typeof ctx.sessions?.get === 'function'
+          ? (id) => ctx.sessions.get(id) !== undefined
+          : undefined
+        for (const message of reducer.sweep({ isLive })) bridge.send(message)
+      } catch (error) {
+        logger.error?.('agent-dafeiyu failed to sweep session state', error)
+      }
+    }, SESSION_SWEEP_MS)
+    sweepTimer.unref?.()
     if (balance.get().status !== 'disabled') bridge.send(createMessage(CompanionMessageKind.BALANCE, balance.get()))
     logger.info?.('agent-dafeiyu companion bridge started')
   }

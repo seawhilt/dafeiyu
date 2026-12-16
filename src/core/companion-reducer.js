@@ -321,11 +321,25 @@ export class CompanionReducer {
     return this.#render()
   }
 
-  /** Called periodically: expire stale errors and sessions that went silent. */
-  sweep() {
+  /**
+   * Called periodically: expire stale errors and sessions that went silent.
+   *
+   * `isLive` lets a host that keeps sessions in its own store say whether a
+   * session still exists. Closed and archived sessions will never send another
+   * event, so an idle record left for them would keep its last state — even an
+   * ERROR — on screen until the silent-session timeout. Only a definite `false`
+   * prunes, and never a record with a turn still running.
+   */
+  sweep({ isLive } = {}) {
     const now = this.now()
+    const canPrune = typeof isLive === 'function'
     let changed = false
     for (const record of [...this.sessions.values()]) {
+      if (canPrune && !record.turnActive && isLive(record.id) === false) {
+        this.sessions.delete(record.id)
+        changed = true
+        continue
+      }
       const silentFor = now - (record.seenAt ?? now)
       if (silentFor > SILENT_SESSION_MS) {
         this.sessions.delete(record.id)
@@ -336,6 +350,12 @@ export class CompanionReducer {
       }
     }
     return changed ? this.#render() : []
+  }
+
+  /** Publish the task list even when its signature says nothing changed.
+   *  A fresh runtime uses this to replace the previous run's snapshot. */
+  forceTasks() {
+    return [createMessage(CompanionMessageKind.TASKS, { tasks: this.#activeTaskList() })]
   }
 
   #idle(record, phase) {

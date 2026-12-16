@@ -468,3 +468,35 @@ test('a session that keeps sending events is never swept', () => {
   }
   assert.equal(reducer.sessions.get('live-session').state, CompanionState.WORKING)
 })
+
+test('sweep forgets a session the host no longer has open, but never a running turn', () => {
+  const reducer = new CompanionReducer()
+  const closed = { header: { id: 'closed-session' } }
+  const running = { header: { id: 'running-session' } }
+  failSession(reducer, closed)
+  reducer.handle(running, event('turn/start', { turn: 1 }, 1))
+  // An inconclusive lookup must not discard anything.
+  assert.deepEqual(reducer.sweep({ isLive: () => undefined }), [])
+  assert.equal(reducer.sessions.get('closed-session').state, CompanionState.ERROR)
+
+  const messages = reducer.sweep({ isLive: (id) => id === 'running-session' })
+  assert.equal(reducer.sessions.has('closed-session'), false)
+  assert.equal(messages.find((message) => message.kind === CompanionMessageKind.STATE).sessionId, 'running-session')
+
+  // Even a host that says otherwise cannot erase an in-flight turn.
+  assert.deepEqual(reducer.sweep({ isLive: () => false }), [])
+  assert.equal(reducer.sessions.get('running-session').turnActive, true)
+})
+
+test('forceTasks publishes the task list even when rendering skipped it', () => {
+  const reducer = new CompanionReducer()
+  const [empty] = reducer.forceTasks()
+  assert.equal(empty.kind, CompanionMessageKind.TASKS)
+  assert.deepEqual(empty.tasks, [])
+
+  // One busy session is below the threshold for regular task-list messages.
+  const busy = reducer.handle(session, event('turn/start', { turn: 1 }, 1)).filter((message) => message.kind === CompanionMessageKind.TASKS)
+  assert.deepEqual(busy, [])
+  const [forced] = reducer.forceTasks()
+  assert.deepEqual(forced.tasks.map((task) => task.sessionId), ['session-main'])
+})

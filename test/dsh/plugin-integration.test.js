@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import { apply, inject } from '../../src/index.js'
 
 test('plugin declares the service dependencies it actually consumes', () => {
@@ -102,6 +102,7 @@ test('plugin forwards DSH-shaped session events and owns helper shutdown', async
   const kinds = messages.map((message) => message.kind).filter((kind) => kind !== 'play')
   assert.deepEqual(kinds, [
     'hello',
+    'tasks',
     'state',
     'state',
     'state',
@@ -241,4 +242,162 @@ test('helper context-menu changes persist through the DSH settings service', asy
   assert.equal(settingsValue.bubbleScale, 0.9)
   assert.equal(settingsValue.reducedMotion, true)
   dispose()
+})
+
+function readMessages(eventLog) {
+  return readFile(eventLog, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return ''
+    throw error
+  }).then((text) => text.trim().split(/\r?\n/).filter(Boolean).map((line) => {
+    try {
+      return JSON.parse(line)
+    } catch {
+      return undefined
+    }
+  }).filter(Boolean))
+}
+
+test('DSH plugin expires a failed turn after 15 minutes without another event', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'agent-dafeiyu-plugin-sweep-'))
+  const eventLog = join(directory, 'events.jsonl')
+  const realNow = Date.now.bind(Date)
+  const waitForReal = async (predicate, timeoutMs = 5000) => {
+    const deadline = realNow() + timeoutMs
+    while (realNow() < deadline) {
+      if (await predicate()) return
+      // Keep real time for the wait itself: Date is mocked in this test.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    throw new Error('timed out waiting for plugin integration condition')
+  }
+  const listeners = new Map()
+  const live = new Map()
+  let dispose
+  let disposed = false
+  let registeredSweep = false
+  t.after(async () => {
+    if (!disposed) dispose?.()
+    mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  })
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: realNow() })
+  const setIntervalSpy = mock.method(globalThis, 'setInterval')
+  const ctx = {
+    sessions: { get: (id) => live.get(id) },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    on(name, callback) {
+      listeners.set(name, callback)
+    },
+    effect(setup) {
+      dispose = setup()
+    },
+  }
+  const session = { header: { id: 'failed-session', cwd: 'D:\\work\\project' } }
+  live.set(session.header.id, session)
+  apply(ctx, {
+    desktopMode: 'standalone',
+    balanceEnabled: false,
+    helper: { headless: true, eventLog, logFile: null, tempDirectory: null, heartbeatMs: 0 },
+  })
+  // The sweep must be a real periodic task, not only a public reducer method
+  // that this host never calls.
+  for (const call of setIntervalSpy.mock.calls) {
+    if (call.arguments[1] === 60_000) registeredSweep = true
+  }
+  setIntervalSpy.mock.restore()
+  assert.equal(registeredSweep, true, 'the plugin registers its reducer sweep')
+
+  listeners.get('session/event')(session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  listeners.get('session/event')(session, {
+    type: 'turn/end',
+    seq: 3,
+    data: { turn: 1, reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message: 'unsupported reasoning_effort' } } },
+  })
+  await waitForReal(async () => (await readMessages(eventLog)).some((message) => message.kind === 'state' && message.state === 'ERROR'))
+  const failedState = (await readMessages(eventLog)).findLast((message) => message.kind === 'state' && message.state === 'ERROR')
+  assert.equal(failedState.message, '任务好像遇到一点问题呢')
+  assert.equal(failedState.stage, '需要处理')
+
+  // TTL is strictly longer than 15 minutes of silence; the 15-minute tick is
+  // not enough, the next one is.
+  mock.timers.tick(15 * 60_000)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal((await readMessages(eventLog)).some((message) => message.kind === 'state' && message.phase === 'expired'), false)
+
+  mock.timers.tick(60_000)
+  await waitForReal(async () => (await readMessages(eventLog)).some((message) => message.kind === 'state' && message.phase === 'expired'))
+  const expired = (await readMessages(eventLog)).findLast((message) => message.kind === 'state' && message.phase === 'expired')
+  assert.equal(expired.state, 'IDLE')
+  assert.equal(expired.sessionId, 'failed-session')
+
+  dispose()
+  disposed = true
+  await waitForReal(async () => (await readMessages(eventLog)).some((message) => message.kind === 'shutdown'))
+  const statesAfterDispose = (await readMessages(eventLog)).filter((message) => message.kind === 'state').length
+  mock.timers.tick(2 * 60_000)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal((await readMessages(eventLog)).filter((message) => message.kind === 'state').length, statesAfterDispose, 'disposal stops the sweep')
+})
+
+test('DSH plugin sweep drops a closed session instead of showing its last error', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'agent-dafeiyu-plugin-closed-'))
+  const eventLog = join(directory, 'events.jsonl')
+  const realNow = Date.now.bind(Date)
+  const waitForReal = async (predicate, timeoutMs = 5000) => {
+    const deadline = realNow() + timeoutMs
+    while (realNow() < deadline) {
+      if (await predicate()) return
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    throw new Error('timed out waiting for plugin integration condition')
+  }
+  const listeners = new Map()
+  const live = new Map()
+  let dispose
+  let disposed = false
+  t.after(async () => {
+    if (!disposed) dispose?.()
+    mock.timers.reset()
+    await rm(directory, { recursive: true, force: true })
+  })
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: realNow() })
+  const ctx = {
+    sessions: { get: (id) => live.get(id) },
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    on(name, callback) {
+      listeners.set(name, callback)
+    },
+    effect(setup) {
+      dispose = setup()
+    },
+  }
+  const closed = { header: { id: 'closed-session', cwd: 'D:\\work\\old' } }
+  const running = { header: { id: 'running-session', cwd: 'D:\\work\\current' } }
+  live.set(closed.header.id, closed)
+  live.set(running.header.id, running)
+  apply(ctx, {
+    desktopMode: 'standalone',
+    balanceEnabled: false,
+    helper: { headless: true, eventLog, logFile: null, tempDirectory: null, heartbeatMs: 0 },
+  })
+  listeners.get('session/event')(closed, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  listeners.get('session/event')(closed, { type: 'turn/end', seq: 2, data: { turn: 1, reason: { kind: 'error' } } })
+  listeners.get('session/event')(running, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+  await waitForReal(async () => (await readMessages(eventLog)).some((message) => message.kind === 'state' && message.state === 'ERROR'))
+  assert.ok((await readMessages(eventLog)).some((message) => message.kind === 'tasks' && message.tasks.some((task) => task.sessionId === 'closed-session')))
+
+  // No session/disposed was observed for it, yet the host store says the
+  // session is gone. One sweep (well before the error TTL) must clear it.
+  live.delete(closed.header.id)
+  mock.timers.tick(60_000)
+  await waitForReal(async () => {
+    const latestState = (await readMessages(eventLog)).findLast((message) => message.kind === 'state')
+    return latestState?.state === 'THINKING' && latestState.sessionId === 'running-session'
+  })
+  const messages = await readMessages(eventLog)
+  const latestTasks = messages.findLast((message) => message.kind === 'tasks')
+  assert.equal(latestTasks.tasks.some((task) => task.sessionId === 'closed-session'), false)
+  dispose()
+  disposed = true
+  await waitForReal(async () => (await readMessages(eventLog)).some((message) => message.kind === 'shutdown'))
 })
